@@ -1,0 +1,128 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: esign
+      POSTGRES_USER: esign
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-CHANGE_ME_STRONG_PASSWORD}
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U esign -d esign"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # Valkey is a BSD-3-Clause drop-in Redis-compatible server (avoids Redis RSALv2/SSPL licensing)
+  valkey:
+    image: valkey/valkey:8-alpine
+    restart: unless-stopped
+    command: ["valkey-server", "--appendonly", "yes"]
+    volumes:
+      - valkey_data:/data
+
+  # S3-compatible object storage (swap for AWS S3, Cloudflare R2, or Azure Blob S3 gateway in cloud prod)
+  minio:
+    image: minio/minio:RELEASE.2024-10-02T17-50-41Z
+    restart: unless-stopped
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: ${ESIGN_S3_ACCESS_KEY:-esign_minio}
+      MINIO_ROOT_PASSWORD: ${ESIGN_S3_SECRET_KEY:-CHANGE_ME_MINIO_PASSWORD}
+    volumes:
+      - minio_data:/data
+
+  # Automatically creates the configured S3 bucket in MinIO on startup
+  minio-init:
+    image: minio/mc:RELEASE.2024-10-08T09-37-26Z
+    depends_on:
+      - minio
+    environment:
+      MINIO_USER: ${ESIGN_S3_ACCESS_KEY:-esign_minio}
+      MINIO_PASS: ${ESIGN_S3_SECRET_KEY:-CHANGE_ME_MINIO_PASSWORD}
+      S3_BUCKET: ${ESIGN_S3_BUCKET:-esign-docs}
+    entrypoint: >
+      /bin/sh -c "
+      until mc alias set local http://minio:9000 \"$$MINIO_USER\" \"$$MINIO_PASS\"; do sleep 2; done;
+      mc mb --ignore-existing local/\"$$S3_BUCKET\";
+      echo Bucket ready: $$S3_BUCKET;
+      "
+
+  api:
+    build:
+      context: .
+      dockerfile: deploy/Dockerfile.backend
+    restart: unless-stopped
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      DATABASE_URL: postgresql://esign:${POSTGRES_PASSWORD:-CHANGE_ME_STRONG_PASSWORD}@postgres:5432/esign
+      REDIS_URL: redis://valkey:6379/0
+      ESIGN_STORAGE_BACKEND: ${ESIGN_STORAGE_BACKEND:-s3}
+      ESIGN_LOCAL_STORAGE_DIR: /app/data/storage
+      ESIGN_TRUSTED_PROXIES: ${ESIGN_TRUSTED_PROXIES:-172.16.0.0/12,10.0.0.0/8,127.0.0.1/32}
+    volumes:
+      - encrypted_storage:/app/data/storage
+    depends_on:
+      postgres:
+        condition: service_healthy
+      valkey:
+        condition: service_started
+      minio-init:
+        condition: service_completed_successfully
+
+  worker:
+    build:
+      context: .
+      dockerfile: deploy/Dockerfile.backend
+    restart: unless-stopped
+    command: ["python", "-m", "app.worker"]
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      DATABASE_URL: postgresql://esign:${POSTGRES_PASSWORD:-CHANGE_ME_STRONG_PASSWORD}@postgres:5432/esign
+      REDIS_URL: redis://valkey:6379/0
+      ESIGN_STORAGE_BACKEND: ${ESIGN_STORAGE_BACKEND:-s3}
+      ESIGN_LOCAL_STORAGE_DIR: /app/data/storage
+    volumes:
+      - encrypted_storage:/app/data/storage
+    depends_on:
+      postgres:
+        condition: service_healthy
+      valkey:
+        condition: service_started
+      minio-init:
+        condition: service_completed_successfully
+
+  frontend:
+    build:
+      context: .
+      dockerfile: deploy/Dockerfile.frontend
+    restart: unless-stopped
+    depends_on:
+      - api
+
+  caddy:
+    image: caddy:2.8-alpine
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      - frontend
+      - api
+
+volumes:
+  pg_data:
+  valkey_data:
+  minio_data:
+  encrypted_storage:
+  caddy_data:
+  caddy_config:

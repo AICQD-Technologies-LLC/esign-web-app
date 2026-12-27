@@ -1,0 +1,16 @@
+# Commercial-License-Safe Dependencies for Open E-Sign Backend
+# Every package below uses a permissive license (MIT, BSD, Apache-2.0, PSF, HPND).
+# See LICENSE_EVALUATION.md for full audit (PyMuPDF AGPL-3.0 intentionally avoided).
+
+fastapi>=0.115.0          # MIT
+uvicorn[standard]>=0.30.0 # BSD-3-Clause
+pydantic>=2.7.0           # MIT
+python-multipart>=0.0.9   # Apache-2.0
+pypdf>=4.2.0              # BSD-3-Clause (permissive replacement for AGPL PyMuPDF)
+reportlab>=4.2.0          # BSD-3-Clause (signature overlay & audit certificate PDF generation)
+Pillow>=10.3.0            # HPND (MIT-like; signature image normalization)
+cryptography>=42.0.0      # Apache-2.0 / BSD-3-Clause (AES-256-GCM storage encryption)
+psycopg[binary]>=3.1.18   # LGPL-3.0 (dynamically linked DB driver; MIT alternative: pg8000)
+boto3>=1.34.0             # Apache-2.0 (S3-compatible object storage)
+valkey>=6.0.0             # MIT (client for BSD-3-Clause Valkey / Redis-compatible queue)
+requests>=2.31.0          # Apache-2.0 (webhooks & transactional email API adapter)

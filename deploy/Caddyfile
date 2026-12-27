@@ -1,0 +1,24 @@
+# Automatic HTTPS Reverse Proxy for Open E-Sign (sign.example.com)
+# Caddy automatically provisions and renews Let's Encrypt TLS certificates.
+
+sign.example.com {
+    encode zstd gzip
+
+    header {
+        Strict-Transport-Security "max-age=31536000; includeSubDomains; preload"
+        X-Content-Type-Options "nosniff"
+        X-Frame-Options "SAMEORIGIN"
+        Referrer-Policy "strict-origin-when-cross-origin"
+        -Server
+    }
+
+    handle /api/* {
+        reverse_proxy api:8000 {
+            header_up X-Forwarded-For {remote_host}
+        }
+    }
+
+    handle {
+        reverse_proxy frontend:80
+    }
+}
