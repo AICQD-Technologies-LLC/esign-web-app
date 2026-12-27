@@ -4,7 +4,7 @@ import pdfWorkerUrl from "pdfjs-dist/build/pdf.worker.min.mjs?url";
 import { ChevronLeft, ChevronRight, Trash2, ZoomIn, ZoomOut } from "lucide-react";
 import type { FieldType, SignatureField, SignatureValue } from "../types";
 
-pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
+pdfjsLib.GlobalWorkerOptions.workerSrc = `${pdfWorkerUrl}${pdfWorkerUrl.includes("?") ? "&" : "?"}v=js2`;
 
 interface PdfViewerCanvasProps {
   pdfBlob: Blob | null;

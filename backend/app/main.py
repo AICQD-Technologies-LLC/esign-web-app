@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import mimetypes
 import os
 import secrets
 import time
@@ -3192,9 +3193,22 @@ def create_app(settings: Optional[Settings] = None, *, seed_demo: Optional[bool]
 
     static_root = cfg.static_dir or (Path(__file__).resolve().parent.parent / "static")
     if static_root.is_dir() and (static_root / "index.html").is_file():
+        # Ensure .mjs (e.g., PDF.js worker) is ALWAYS served as JavaScript, even on Windows where
+        # mimetypes.init() reads HKCR\.mjs -> text/plain from the registry!
+        mimetypes.init()
+        mimetypes.add_type("text/javascript", ".mjs", strict=True)
+        mimetypes.add_type("text/javascript", ".js", strict=True)
+
+        class _SafeStaticFiles(StaticFiles):
+            async def get_response(self, path: str, scope: Any) -> Response:
+                resp = await super().get_response(path, scope)
+                if path.lower().endswith(".mjs"):
+                    resp.headers["content-type"] = "text/javascript; charset=utf-8"
+                return resp
+
         assets_dir = static_root / "assets"
         if assets_dir.is_dir():
-            app.mount("/assets", StaticFiles(directory=str(assets_dir)), name="assets")
+            app.mount("/assets", _SafeStaticFiles(directory=str(assets_dir)), name="assets")
 
         @app.get("/{full_path:path}", include_in_schema=False)
         def serve_spa(full_path: str) -> Response:
