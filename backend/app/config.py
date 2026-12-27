@@ -65,8 +65,12 @@ class Settings:
     max_upload_mb: int = 25
     rate_limit_per_minute: int = 120
     login_rate_limit_per_minute: int = 5
+    resend_rate_limit_per_minute: int = 10
     idempotency_lease_seconds: int = 30
     finalization_lease_seconds: int = 30
+    email_outbox_lease_seconds: int = 60
+    email_max_attempts: int = 5
+    email_retry_window_hours: int = 24
     trusted_proxies: List[str] = field(default_factory=list)
     allow_private_webhooks: bool = False
     clamav_host: str | None = None
@@ -110,12 +114,29 @@ class Settings:
             raise RuntimeError(
                 "Insecure ESIGN_STORAGE_ENCRYPTION_KEY in production: must be >= 32 characters and not a default or CHANGE_ME value."
             )
+        on_azure = bool(os.getenv("WEBSITE_SITE_NAME") or os.getenv("WEBSITE_INSTANCE_ID"))
         if self.database_url.startswith(("postgresql://", "postgres://")):
             parsed = urlparse(self.database_url)
             pw = parsed.password or ""
             if _is_insecure_secret(pw, builtins=_WEAK_DB_PASSWORDS):
                 raise RuntimeError(
                     "Insecure PostgreSQL password in DATABASE_URL for production: must be >= 32 characters and not a default or CHANGE_ME value."
+                )
+        elif self.database_url.startswith("sqlite"):
+            on_home_share = "/home/" in self.database_url.lower()
+            if on_azure or on_home_share:
+                raise RuntimeError(
+                    "Refusing to start in production with SQLite on Azure App Service or the /home network share "
+                    "(SQLite WAL/file locking is unsafe on SMB/CIFS shares). Configure PostgreSQL via DATABASE_URL "
+                    "(e.g., Azure Database for PostgreSQL Flexible Server)."
+                )
+        if on_azure and self.storage_backend == "local":
+            storage_posix = self.local_storage_dir.as_posix()
+            if not (storage_posix == "/home" or storage_posix.startswith("/home/")):
+                raise RuntimeError(
+                    f"Refusing to start in production on Azure App Service with local storage outside /home "
+                    f"(got {storage_posix!r}). Azure's /tmp app directory is ephemeral; set ESIGN_LOCAL_STORAGE_DIR "
+                    f"to a persistent path under /home (e.g., /home/site/esign-data/storage) or use ESIGN_STORAGE_BACKEND=s3."
                 )
 
     @classmethod
@@ -153,8 +174,12 @@ class Settings:
             max_upload_mb=int(os.getenv("ESIGN_MAX_UPLOAD_MB", "25")),
             rate_limit_per_minute=int(os.getenv("ESIGN_RATE_LIMIT_PER_MINUTE", "120")),
             login_rate_limit_per_minute=int(os.getenv("ESIGN_LOGIN_RATE_LIMIT_PER_MINUTE", "5")),
+            resend_rate_limit_per_minute=int(os.getenv("ESIGN_RESEND_RATE_LIMIT_PER_MINUTE", "10")),
             idempotency_lease_seconds=int(os.getenv("ESIGN_IDEMPOTENCY_LEASE_SECONDS", "30")),
             finalization_lease_seconds=int(os.getenv("ESIGN_FINALIZATION_LEASE_SECONDS", "30")),
+            email_outbox_lease_seconds=int(os.getenv("ESIGN_EMAIL_OUTBOX_LEASE_SECONDS", "60")),
+            email_max_attempts=int(os.getenv("ESIGN_EMAIL_MAX_ATTEMPTS", "5")),
+            email_retry_window_hours=int(os.getenv("ESIGN_EMAIL_RETRY_WINDOW_HOURS", "24")),
             trusted_proxies=[x.strip() for x in proxies_raw.split(",") if x.strip()],
             allow_private_webhooks=_parse_bool(os.getenv("ESIGN_ALLOW_PRIVATE_WEBHOOKS"), False),
             clamav_host=os.getenv("ESIGN_CLAMAV_HOST") or None,

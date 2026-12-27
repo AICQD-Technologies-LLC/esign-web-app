@@ -192,10 +192,10 @@ class Database:
             return [dict(r) for r in rows]
 
     def run_migrations(self) -> List[str]:
-        """Apply all unapplied .sql files in migrations/ in lexicographical order."""
+        """Apply all unapplied .sql files in migrations/ in lexicographical order under a cross-process DB lock."""
         applied: List[str] = []
         sql_files = sorted(MIGRATIONS_DIR.glob("*.sql"))
-        with self.connection() as conn:
+        with self.locked_org_transaction("__schema_migrations__") as conn:
             cur = conn.cursor()
             cur.execute(
                 "CREATE TABLE IF NOT EXISTS schema_migrations (version TEXT PRIMARY KEY, applied_at TEXT NOT NULL)"
@@ -224,22 +224,15 @@ class Database:
                             (new_subj, new_prev, row["id"]),
                         )
                 raw_sql = path.read_text(encoding="utf-8")
-                if self.is_postgres:
-                    ddl = _adapt_sql_for_postgres(raw_sql)
-                    ddl_clean = "\n".join(
-                        line for line in ddl.splitlines() if not line.lstrip().startswith("--")
-                    )
-                    for stmt in [s.strip() for s in ddl_clean.split(";") if s.strip()]:
-                        cur.execute(stmt)
-                    cur.execute(
-                        "INSERT INTO schema_migrations (version, applied_at) VALUES (%s, %s)",
-                        (version, utc_now_iso()),
-                    )
-                else:
-                    conn.executescript(raw_sql)
-                    cur.execute(
-                        "INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)",
-                        (version, utc_now_iso()),
-                    )
+                ddl = _adapt_sql_for_postgres(raw_sql) if self.is_postgres else raw_sql
+                ddl_clean = "\n".join(
+                    line for line in ddl.splitlines() if not line.lstrip().startswith("--")
+                )
+                for stmt in [s.strip() for s in ddl_clean.split(";") if s.strip()]:
+                    cur.execute(stmt)
+                cur.execute(
+                    self._query("INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)"),
+                    (version, utc_now_iso()),
+                )
                 applied.append(version)
         return applied

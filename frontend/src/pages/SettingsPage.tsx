@@ -433,7 +433,7 @@ export function SettingsPage({ user }: { user: UserProfile }) {
           <div className="flex gap-2">
             <input
               type="url"
-              placeholder="https://your-app.example.com/webhooks/esign-agent-skill"
+              placeholder="https://your-app.example.com/webhooks/esign"
               value={webhookUrl}
               onChange={(e) => setWebhookUrl(e.target.value)}
               className="flex-1 rounded-lg border border-slate-300 px-3 py-2 text-xs"

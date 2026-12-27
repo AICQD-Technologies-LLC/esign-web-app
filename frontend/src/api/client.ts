@@ -11,14 +11,14 @@ import type {
 const API_BASE = "/api/v1";
 
 export function getAuthToken(): string | null {
-  return localStorage.getItem("esign_skill_token");
+  return localStorage.getItem("esign_token");
 }
 
 export function setAuthToken(token: string | null): void {
   if (token) {
-    localStorage.setItem("esign_skill_token", token);
+    localStorage.setItem("esign_token", token);
   } else {
-    localStorage.removeItem("esign_skill_token");
+    localStorage.removeItem("esign_token");
   }
 }
 
@@ -173,6 +173,35 @@ export const api = {
     apiFetch<SignatureRequestRecord>(`/signature-requests/${encodeURIComponent(requestId)}/cancel`, {
       method: "POST",
       body: JSON.stringify({ reason, notify_signers: true }),
+    }),
+
+  listEmailOutbox: (requestId?: string, status?: string) => {
+    const q = new URLSearchParams();
+    if (requestId) q.set("request_id", requestId);
+    if (status) q.set("status", status);
+    const qs = q.toString();
+    return apiFetch<{
+      items: Array<{
+        id: string;
+        request_id: string;
+        signer_id: string;
+        recipient_email: string;
+        template_type: string;
+        status: string;
+        attempt_count: number;
+        max_attempts: number;
+        last_error: string | null;
+        updated_at: string;
+      }>;
+    }>(`/email-outbox${qs ? `?${qs}` : ""}`);
+  },
+
+  resendOutboxEmail: (requestId: string, outboxId: string) =>
+    apiFetch<{
+      outbox_id: string;
+      delivery: { signer_id: string; email: string; status: string; error_message?: string | null };
+    }>(`/signature-requests/${encodeURIComponent(requestId)}/outbox/${encodeURIComponent(outboxId)}/resend`, {
+      method: "POST",
     }),
 
   listTemplates: () => apiFetch<{ items: TemplateItem[] }>("/templates"),

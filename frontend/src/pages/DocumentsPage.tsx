@@ -18,16 +18,30 @@ export function DocumentsPage() {
     requestId: string;
     failures: Array<{ signer_id: string; email: string; error_message?: string | null }>;
   } | null>(null);
+  const [failedOutbox, setFailedOutbox] = useState<
+    Array<{
+      id: string;
+      request_id: string;
+      signer_id: string;
+      recipient_email: string;
+      template_type: string;
+      attempt_count: number;
+      max_attempts: number;
+      last_error: string | null;
+    }>
+  >([]);
   const [sendingId, setSendingId] = useState<string | null>(null);
   const [uploading, setUploading] = useState(false);
 
   const loadData = async () => {
-    const [libRes, reqRes] = await Promise.all([
+    const [libRes, reqRes, outboxRes] = await Promise.all([
       api.listLibrary(search || undefined),
       api.listRequests(statusFilter || undefined, search || undefined),
+      api.listEmailOutbox(undefined, "failed").catch(() => ({ items: [] })),
     ]);
     setLibrary(libRes.items);
     setRequests(reqRes.items);
+    setFailedOutbox(outboxRes.items);
   };
 
   useEffect(() => {
@@ -73,6 +87,47 @@ export function DocumentsPage() {
 
       {message && (
         <div className="p-3.5 rounded-xl bg-blue-50 border border-blue-200 text-brand-800 text-xs">{message}</div>
+      )}
+
+      {failedOutbox.length > 0 && (
+        <div className="p-3.5 rounded-xl bg-rose-50 border border-rose-300 text-rose-900 text-xs space-y-2">
+          <div className="font-semibold">
+            Failed Email Deliveries ({failedOutbox.length}) — Automatic retries stopped after maximum attempts:
+          </div>
+          {failedOutbox.map((item) => (
+            <div key={item.id} className="flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-rose-200">
+              <div>
+                <strong>{item.recipient_email}</strong> ({item.template_type}) · Attempts: {item.attempt_count}/
+                {item.max_attempts} · Error: {item.last_error || "delivery failed"}
+              </div>
+              <button
+                type="button"
+                disabled={sendingId !== null}
+                onClick={async () => {
+                  setSendingId(item.id);
+                  try {
+                    const res = await api.resendOutboxEmail(item.request_id, item.id);
+                    if (res.delivery.status === "sent") {
+                      setMessage(`Manually resent ${item.template_type} email to ${item.recipient_email}.`);
+                    } else {
+                      setMessage(
+                        `Manual resend to ${item.recipient_email} failed: ${res.delivery.error_message || "transport error"}`,
+                      );
+                    }
+                    await loadData();
+                  } catch (err) {
+                    setMessage(err instanceof Error ? err.message : "Manual resend failed");
+                  } finally {
+                    setSendingId(null);
+                  }
+                }}
+                className="px-3 py-1 rounded-lg bg-rose-700 text-white font-medium hover:bg-rose-800 disabled:opacity-50"
+              >
+                {sendingId === item.id ? "Resending..." : "Manual Resend"}
+              </button>
+            </div>
+          ))}
+        </div>
       )}
 
       {deliveryWarning && (

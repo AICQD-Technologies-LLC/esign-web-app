@@ -4,6 +4,18 @@
 sign.example.com {
     encode zstd gzip
 
+    # Redact live signing/completion tokens in /sign/<token> and /api/v1/public/sign/<token>
+    log {
+        output stdout
+        format filter {
+            wrap json
+            fields {
+                request>uri regexp "(/sign/)[A-Za-z0-9_-]+" "${1}[REDACTED]"
+                request>headers>Referer regexp "(/sign/)[A-Za-z0-9_-]+" "${1}[REDACTED]"
+            }
+        }
+    }
+
     header {
         Strict-Transport-Security "max-age=31536000; includeSubDomains; preload"
         X-Content-Type-Options "nosniff"

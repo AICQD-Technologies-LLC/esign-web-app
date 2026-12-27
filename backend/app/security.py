@@ -396,8 +396,8 @@ class DocumentCipher:
 
     def __init__(self, master_key: str) -> None:
         raw = master_key.encode("utf-8")
-        self._enc_key = hashlib.sha256(b"esign-agent-skill-enc:" + raw).digest()
-        self._mac_key = hashlib.sha256(b"esign-agent-skill-mac:" + raw).digest()
+        self._enc_key = hashlib.sha256(b"esign-enc:" + raw).digest()
+        self._mac_key = hashlib.sha256(b"esign-mac:" + raw).digest()
         try:
             from cryptography.hazmat.primitives.ciphers.aead import AESGCM  # type: ignore[import-untyped]
 

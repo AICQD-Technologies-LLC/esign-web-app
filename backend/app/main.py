@@ -8,6 +8,7 @@ import os
 import secrets
 import time
 import uuid
+from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -17,11 +18,12 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
-from . import finalization
+from . import finalization, outbox
 from .audit import AuditLedger
 from .config import Settings
 from .database import Database, utc_now_iso
 from .email_service import EmailService
+from .logging_config import install_access_log_redaction
 from .malware import scan_pdf_upload
 from .pdf_engine import (
     analyze_pdf_fields,
@@ -115,6 +117,7 @@ class AppContainer:
         self.webhooks = WebhookDispatcher(self.db, allow_private_webhooks=settings.allow_private_webhooks)
         self.rate_limiter = RateLimiter(max_requests=settings.rate_limit_per_minute, window_seconds=60)
         self.login_rate_limiter = RateLimiter(max_requests=settings.login_rate_limit_per_minute, window_seconds=60)
+        self.resend_rate_limiter = RateLimiter(max_requests=settings.resend_rate_limit_per_minute, window_seconds=60)
 
 
 def _check_no_default_demo_passwords(db: Database) -> None:
@@ -211,6 +214,7 @@ def create_app(settings: Optional[Settings] = None, *, seed_demo: Optional[bool]
         cfg.seed_demo = seed_demo
 
     # Issue 1, 4 & Re-audit 8: fail closed on invalid trusted_proxies or insecure production config
+    install_access_log_redaction()
     cfg.validate_production_security()
     if cfg.env.strip().lower() == "production" and not cfg.trusted_proxies:
         logger.warning(
@@ -233,6 +237,12 @@ def create_app(settings: Optional[Settings] = None, *, seed_demo: Optional[bool]
     if cfg.env.strip().lower() == "production":
         _check_no_default_demo_passwords(container.db)
 
+    @asynccontextmanager
+    async def _lifespan(_app: FastAPI):
+        # Re-install AFTER Uvicorn runs configure_logging() so dictConfig never drops the filter
+        install_access_log_redaction()
+        yield
+
     app = FastAPI(
         title="Open E-Sign REST API",
         version="1.1.0",
@@ -243,6 +253,7 @@ def create_app(settings: Optional[Settings] = None, *, seed_demo: Optional[bool]
         docs_url="/api/docs",
         redoc_url="/api/redoc",
         openapi_url="/api/openapi.json",
+        lifespan=_lifespan,
     )
     app.state.container = container
 
@@ -1294,8 +1305,118 @@ def create_app(settings: Optional[Settings] = None, *, seed_demo: Optional[bool]
         ]
         return {"items": sanitized}
 
-    # =========================================================================
-    # DOCUMENTS: UPLOAD, VERSIONING, PREVIEW, ANALYZE, FIELDS, LIST
+    @app.get("/api/v1/email-outbox", tags=["Notifications"])
+    def list_email_outbox(
+        request_id: Optional[str] = None,
+        status: Optional[str] = None,
+        actor: Dict[str, Any] = Depends(get_current_actor),
+    ) -> Dict[str, Any]:
+        require_perm(actor, "requests:read")
+        clauses = ["org_id = ?"]
+        params: List[Any] = [actor["org_id"]]
+        if request_id:
+            clauses.append("request_id = ?")
+            params.append(request_id)
+        if status:
+            clauses.append("status = ?")
+            params.append(status)
+        rows = container.db.fetchall(
+            f"""
+            SELECT id, org_id, request_id, signer_id, recipient_email, template_type, send_key,
+                   status, attempt_count, max_attempts, next_attempt_at, last_error,
+                   delivery_id, first_enqueued_at, expires_retry_at, sent_at, created_at, updated_at
+            FROM email_outbox
+            WHERE {' AND '.join(clauses)}
+            ORDER BY updated_at DESC
+            LIMIT 100
+            """,
+            params,
+        )
+        return {"items": rows}
+
+    @app.post("/api/v1/signature-requests/{request_id}/outbox/{outbox_id}/resend", tags=["Notifications"])
+    def manual_resend_outbox_email(
+        request_id: str,
+        outbox_id: str,
+        request: Request,
+        actor: Dict[str, Any] = Depends(get_current_actor),
+    ) -> Dict[str, Any]:
+        # Sixth Audit Item 1: Block API keys (403), allow ONLY 'failed' rows (409), and rate-limit everyone (429)!
+        require_human_session(actor, "Manually resending failed emails")
+        require_perm(actor, "requests:send")
+        ip, _ = _client_meta(request)
+        org_ok, _ = container.resend_rate_limiter.allow(f"resend:org:{actor['org_id']}")
+        usr_ok, _ = container.resend_rate_limiter.allow(f"resend:user:{actor['user']['id']}:{ip}")
+        if not org_ok or not usr_ok:
+            raise HTTPException(
+                status_code=429,
+                detail="Too many manual email resend attempts. Please wait one minute before retrying.",
+                headers={"Retry-After": "60"},
+            )
+        ob = container.db.fetchone(
+            "SELECT * FROM email_outbox WHERE id = ? AND request_id = ? AND org_id = ?",
+            (outbox_id, request_id, actor["org_id"]),
+        )
+        if not ob:
+            raise HTTPException(status_code=404, detail="Outbox email record not found")
+        if ob["status"] != "failed":
+            raise HTTPException(
+                status_code=409,
+                detail=f"Manual resend is only allowed for failed email rows (current status: {ob['status']!r}).",
+            )
+        req = container.db.fetchone("SELECT * FROM signature_requests WHERE id = ? AND org_id = ?", (request_id, actor["org_id"]))
+        if not req:
+            raise HTTPException(status_code=404, detail="Signature request not found")
+        doc = container.db.fetchone("SELECT deleted_at FROM documents WHERE id = ?", (req["document_id"],))
+        if not doc or doc.get("deleted_at") is not None:
+            raise HTTPException(status_code=410, detail="Document has been purged by retention policy")
+
+        now = utc_now_iso()
+        new_send_key = f"resend:{uuid.uuid4().hex[:12]}"
+        with container.db.locked_org_transaction(actor["org_id"]) as conn:
+            updated_old = container.db.execute_in_conn(
+                conn,
+                "UPDATE email_outbox SET status = 'superseded', lease_owner = NULL, lease_expires_at = NULL, updated_at = ? WHERE id = ? AND status = 'failed'",
+                (now, outbox_id),
+            )
+            if updated_old != 1:
+                raise HTTPException(status_code=409, detail="Outbox row is no longer in 'failed' status")
+            new_ob_id = outbox.enqueue_email_in_conn(
+                container.db,
+                conn,
+                org_id=actor["org_id"],
+                request_id=request_id,
+                signer_id=ob["signer_id"],
+                recipient_email=ob["recipient_email"],
+                template_type=ob["template_type"],
+                send_key=new_send_key,
+                subject_override=ob.get("subject_override"),
+                personal_message=ob.get("personal_message"),
+                max_attempts=cfg.email_max_attempts,
+                retry_window_hours=cfg.email_retry_window_hours,
+            )
+
+        res = outbox.deliver_outbox_row(
+            settings=cfg,
+            db=container.db,
+            audit=container.audit,
+            emailer=container.emailer,
+            outbox_id=new_ob_id,
+        )
+        if res is None:
+            raise HTTPException(status_code=409, detail="Email is no longer eligible to resend")
+        return {
+            "outbox_id": new_ob_id,
+            "previous_outbox_id": outbox_id,
+            "delivery": {
+                "signer_id": res["signer_id"],
+                "email": res["email"],
+                "delivery_id": res["delivery_id"],
+                "status": res["status"],
+                "error_message": res["error_message"],
+                "sent_at": res["sent_at"],
+            },
+        }
     # =========================================================================
 
     @app.post("/api/v1/documents", status_code=201, tags=["Documents"])
@@ -2003,11 +2124,12 @@ def create_app(settings: Optional[Settings] = None, *, seed_demo: Optional[bool]
                 _validate_field_assignments(fields, candidate_all_signers)
 
             now = utc_now_iso()
-            # Re-audit Item 5: Apply revoke + delete + insert + workflow_mode update in ONE atomic DB transaction!
+            enqueued_outbox_ids: List[str] = []
+            # Re-audit Item 5 & Fifth Audit Outbox: Apply signer edit + enqueue new invitations in ONE atomic DB transaction!
             with container.db.locked_org_transaction(actor["org_id"]) as conn:
                 container.db.execute_in_conn(
                     conn,
-                    "UPDATE request_signers SET token_revoked_at = ? WHERE request_id = ? AND status != 'signed'",
+                    "UPDATE request_signers SET token_revoked_at = ?, pending_token_hash = NULL, pending_token_expires_at = NULL WHERE request_id = ? AND status != 'signed'",
                     (now, request_id),
                 )
                 container.db.execute_in_conn(
@@ -2032,22 +2154,42 @@ def create_app(settings: Optional[Settings] = None, *, seed_demo: Optional[bool]
                     "UPDATE signature_requests SET workflow_mode = ?, updated_at = ? WHERE id = ?",
                     (body.workflow_mode, now, request_id),
                 )
+                if is_active and new_signers_spec:
+                    all_signers_tx = container.db.fetchall_in_conn(
+                        conn,
+                        "SELECT * FROM request_signers WHERE request_id = ? ORDER BY routing_order ASC, created_at ASC",
+                        (request_id,),
+                    )
+                    unsigned_tx = [s for s in all_signers_tx if s["status"] != "signed"]
+                    if unsigned_tx:
+                        min_order = min(int(s["routing_order"]) for s in unsigned_tx)
+                        for s in unsigned_tx:
+                            if s["status"] == "pending" and (body.workflow_mode == "parallel" or int(s["routing_order"]) == min_order):
+                                ob_id = outbox.enqueue_email_in_conn(
+                                    container.db,
+                                    conn,
+                                    org_id=actor["org_id"],
+                                    request_id=request_id,
+                                    signer_id=s["id"],
+                                    recipient_email=s["email"],
+                                    template_type="invitation",
+                                    send_key="initial",
+                                    subject_override=req.get("email_subject"),
+                                    personal_message=s.get("personal_message") or req.get("email_message"),
+                                    max_attempts=cfg.email_max_attempts,
+                                    retry_window_hours=cfg.email_retry_window_hours,
+                                )
+                                enqueued_outbox_ids.append(ob_id)
 
-            # Invite newly added eligible signers ONLY after transaction committed cleanly
-            if is_active and new_signers_spec:
-                req = container.db.fetchone("SELECT * FROM signature_requests WHERE id = ?", (request_id,))
-                org = container.db.fetchone("SELECT * FROM organizations WHERE id = ?", (actor["org_id"],))
-                assert req is not None and org is not None
-                all_signers = container.db.fetchall(
-                    "SELECT * FROM request_signers WHERE request_id = ? ORDER BY routing_order ASC, created_at ASC",
-                    (request_id,),
+            # Deliver newly enqueued outbox invitations outside the DB lock (leased!)
+            for ob_id in enqueued_outbox_ids:
+                outbox.deliver_outbox_row(
+                    settings=cfg,
+                    db=container.db,
+                    audit=container.audit,
+                    emailer=container.emailer,
+                    outbox_id=ob_id,
                 )
-                unsigned = [s for s in all_signers if s["status"] != "signed"]
-                if unsigned:
-                    min_order = min(int(s["routing_order"]) for s in unsigned)
-                    for s in unsigned:
-                        if s["status"] == "pending" and (body.workflow_mode == "parallel" or int(s["routing_order"]) == min_order):
-                            _issue_signer_invitation(org, req, s)
 
             result = _serialize_request(container.db.fetchone("SELECT * FROM signature_requests WHERE id = ?", (request_id,)))
             if owns_idem:
@@ -2087,8 +2229,10 @@ def create_app(settings: Optional[Settings] = None, *, seed_demo: Optional[bool]
                 confirmation_token=opts.confirmation_token,
             )
 
-            # Third Audit Items 4 & 5: Validate expires_at & fields, then atomically flip draft->sent BEFORE issuing links!
+            # Third & Fifth Audit: Validate, flip draft->sent, write request.sent audit, AND enqueue email_outbox in ONE transaction!
             now = utc_now_iso()
+            enqueued_outbox_ids: List[str] = []
+            personalized = opts.personalized_messages or {}
             with container.db.locked_org_transaction(actor["org_id"]) as conn:
                 req = container.db.fetchone_in_conn(
                     conn,
@@ -2132,43 +2276,75 @@ def create_app(settings: Optional[Settings] = None, *, seed_demo: Optional[bool]
                 req = container.db.fetchone_in_conn(conn, "SELECT * FROM signature_requests WHERE id = ?", (request_id,))
                 assert req is not None
 
-            min_order = min(int(s["routing_order"]) for s in signers)
+                min_order = min(int(s["routing_order"]) for s in signers)
+                for s in signers:
+                    if req["workflow_mode"] == "parallel" or int(s["routing_order"]) == min_order:
+                        custom_msg = personalized.get(s["email"]) or personalized.get(s["id"]) or opts.email_message or s.get("personal_message") or req.get("email_message")
+                        ob_id = outbox.enqueue_email_in_conn(
+                            container.db,
+                            conn,
+                            org_id=actor["org_id"],
+                            request_id=request_id,
+                            signer_id=s["id"],
+                            recipient_email=s["email"],
+                            template_type="invitation",
+                            send_key="initial",
+                            subject_override=opts.email_subject or req.get("email_subject"),
+                            personal_message=custom_msg,
+                            max_attempts=cfg.email_max_attempts,
+                            retry_window_hours=cfg.email_retry_window_hours,
+                        )
+                        enqueued_outbox_ids.append(ob_id)
+
+                container.audit.record(
+                    org_id=actor["org_id"],
+                    request_id=request_id,
+                    document_id=req["document_id"],
+                    actor_type="user",
+                    actor_id=actor["user"]["id"],
+                    actor_email=actor["user"]["email"],
+                    event_type="request.sent",
+                    ip_address=ip,
+                    user_agent=ua,
+                    document_sha256=pinned_sha,
+                    payload={
+                        "workflow_mode": req["workflow_mode"],
+                        "invited_count": len(enqueued_outbox_ids),
+                    },
+                    conn=conn,
+                )
+
             signing_links: Dict[str, str] = {}
             email_deliveries: List[Dict[str, Any]] = []
-            personalized = opts.personalized_messages or {}
-            for s in signers:
-                if req["workflow_mode"] == "parallel" or int(s["routing_order"]) == min_order:
-                    custom_msg = personalized.get(s["email"]) or personalized.get(s["id"]) or opts.email_message
-                    raw_token, deliv = _issue_signer_invitation(
-                        org,
-                        req,
-                        s,
-                        email_subject=opts.email_subject,
-                        personal_message=custom_msg,
-                    )
-                    signing_links[s["email"]] = f"{cfg.public_base_url}/sign/{raw_token}"
-                    email_deliveries.append(deliv)
+            for ob_id in enqueued_outbox_ids:
+                res = outbox.deliver_outbox_row(
+                    settings=cfg,
+                    db=container.db,
+                    audit=container.audit,
+                    emailer=container.emailer,
+                    outbox_id=ob_id,
+                )
+                if res is None:
+                    continue
+                if res.get("raw_token"):
+                    signing_links[res["email"]] = f"{cfg.public_base_url}/sign/{res['raw_token']}"
+                email_deliveries.append(
+                    {
+                        "signer_id": res["signer_id"],
+                        "email": res["email"],
+                        "delivery_id": res["delivery_id"],
+                        "outbox_id": res["outbox_id"],
+                        "status": res["status"],
+                        "error_message": res["error_message"],
+                        "sent_at": res["sent_at"],
+                    }
+                )
 
             delivery_failures = [d for d in email_deliveries if d["status"] != "sent"]
-            container.audit.record(
-                org_id=actor["org_id"],
-                request_id=request_id,
-                document_id=req["document_id"],
-                actor_type="user",
-                actor_id=actor["user"]["id"],
-                actor_email=actor["user"]["email"],
-                event_type="request.sent",
-                ip_address=ip,
-                user_agent=ua,
-                document_sha256=pinned_sha,
-                payload={
-                    "workflow_mode": req["workflow_mode"],
-                    "invited_count": len(signing_links),
-                    "delivery_failure_count": len(delivery_failures),
-                },
-            )
             container.webhooks.dispatch(actor["org_id"], "request.sent", {"request_id": request_id, "title": req["title"]})
-            serialized = _serialize_request(req)
+            fresh_req = container.db.fetchone("SELECT * FROM signature_requests WHERE id = ?", (request_id,))
+            assert fresh_req is not None
+            serialized = _serialize_request(fresh_req)
             serialized["email_deliveries"] = email_deliveries
             serialized["delivery_failures"] = delivery_failures
             # Issue 7 & Third Audit Item 1: NEVER return signing_links to the sender in production!
@@ -2225,27 +2401,70 @@ def create_app(settings: Optional[Settings] = None, *, seed_demo: Optional[bool]
 
             signers = container.db.fetchall("SELECT * FROM request_signers WHERE request_id = ?", (request_id,))
             reminded: List[str] = []
-            email_deliveries: List[Dict[str, Any]] = []
+            enqueued_rem_ids: List[str] = []
             now = utc_now_iso()
-            for s in signers:
-                if opts.signer_ids and s["id"] not in opts.signer_ids:
-                    continue
-                if opts.only_pending and s["status"] not in {"invited", "viewed"}:
-                    continue
-                # Issue 9 & Third Audit Item 3: Rotate signing token and track per-signer delivery status
-                _, deliv = _issue_signer_invitation(
-                    org,
-                    req,
-                    s,
-                    personal_message=opts.message,
-                    template_type="reminder",
+            with container.db.locked_org_transaction(actor["org_id"]) as conn:
+                for s in signers:
+                    if opts.signer_ids and s["id"] not in opts.signer_ids:
+                        continue
+                    has_prior_invite = (
+                        container.db.fetchone_in_conn(
+                            conn,
+                            "SELECT id FROM email_outbox WHERE request_id = ? AND signer_id = ? AND template_type = 'invitation' LIMIT 1",
+                            (request_id, s["id"]),
+                        )
+                        is not None
+                    )
+                    if opts.only_pending and s["status"] not in {"invited", "viewed"} and not (s["status"] == "pending" and has_prior_invite):
+                        continue
+                    # Supersede any pending/failed prior invitation/reminder outbox rows for this signer so worker won't double-send
+                    container.db.execute_in_conn(
+                        conn,
+                        """
+                        UPDATE email_outbox
+                        SET status = 'superseded', lease_owner = NULL, lease_expires_at = NULL, updated_at = ?
+                        WHERE request_id = ? AND signer_id = ? AND template_type IN ('invitation', 'reminder') AND status IN ('pending', 'failed')
+                        """,
+                        (now, request_id, s["id"]),
+                    )
+                    tpl_kind = "invitation" if s["status"] == "pending" else "reminder"
+                    ob_id = outbox.enqueue_email_in_conn(
+                        container.db,
+                        conn,
+                        org_id=actor["org_id"],
+                        request_id=request_id,
+                        signer_id=s["id"],
+                        recipient_email=s["email"],
+                        template_type=tpl_kind,
+                        send_key=f"manual:{uuid.uuid4().hex[:12]}",
+                        personal_message=opts.message,
+                        max_attempts=cfg.email_max_attempts,
+                        retry_window_hours=cfg.email_retry_window_hours,
+                    )
+                    enqueued_rem_ids.append(ob_id)
+                    reminded.append(s["id"])
+
+            email_deliveries: List[Dict[str, Any]] = []
+            for ob_id in enqueued_rem_ids:
+                res = outbox.deliver_outbox_row(
+                    settings=cfg,
+                    db=container.db,
+                    audit=container.audit,
+                    emailer=container.emailer,
+                    outbox_id=ob_id,
                 )
-                container.db.execute(
-                    "UPDATE request_signers SET last_reminded_at = ?, reminder_count = reminder_count + 1 WHERE id = ?",
-                    (now, s["id"]),
-                )
-                reminded.append(s["id"])
-                email_deliveries.append(deliv)
+                if res is not None:
+                    email_deliveries.append(
+                        {
+                            "signer_id": res["signer_id"],
+                            "email": res["email"],
+                            "delivery_id": res["delivery_id"],
+                            "outbox_id": res["outbox_id"],
+                            "status": res["status"],
+                            "error_message": res["error_message"],
+                            "sent_at": res["sent_at"],
+                        }
+                    )
 
             delivery_failures = [d for d in email_deliveries if d["status"] != "sent"]
             container.audit.record(
@@ -2301,8 +2520,9 @@ def create_app(settings: Optional[Settings] = None, *, seed_demo: Optional[bool]
                 confirmation_token=opts.confirmation_token,
             )
 
-            # Third Audit Item 2: Atomic conditional cancel under shared per-org DB lock BEFORE sending emails!
+            # Third & Fifth Audit: Atomic conditional cancel + cancel pending invites + audit + enqueue cancel emails in ONE tx!
             now = utc_now_iso()
+            cancel_outbox_ids: List[str] = []
             with container.db.locked_org_transaction(actor["org_id"]) as conn:
                 req = container.db.fetchone_in_conn(
                     conn,
@@ -2327,34 +2547,57 @@ def create_app(settings: Optional[Settings] = None, *, seed_demo: Optional[bool]
                     raise HTTPException(status_code=409, detail="Request is already terminal or currently being finalized")
                 container.db.execute_in_conn(
                     conn,
-                    "UPDATE request_signers SET token_revoked_at = ? WHERE request_id = ? AND status != 'signed'",
+                    "UPDATE request_signers SET token_revoked_at = ?, pending_token_hash = NULL, pending_token_expires_at = NULL WHERE request_id = ? AND status != 'signed'",
                     (now, request_id),
                 )
-            org = container.db.fetchone("SELECT * FROM organizations WHERE id = ?", (actor["org_id"],))
-            assert org is not None
-            if opts.notify_signers:
-                for s in container.db.fetchall("SELECT * FROM request_signers WHERE request_id = ?", (request_id,)):
-                    container.emailer.send_email(
-                        org=org,
-                        to_email=s["email"],
-                        template_type="canceled",
-                        context={"signer_name": s["name"], "title": req["title"], "personal_message": opts.reason or "Canceled by sender"},
-                        request_id=request_id,
-                        signer_id=s["id"],
-                    )
-            container.audit.record(
-                org_id=actor["org_id"],
-                request_id=request_id,
-                document_id=req["document_id"],
-                actor_type="user",
-                actor_id=actor["user"]["id"],
-                actor_email=actor["user"]["email"],
-                event_type="request.canceled",
-                ip_address=ip,
-                user_agent=ua,
-                document_sha256=req.get("pinned_document_sha256"),
-                payload={"reason": opts.reason},
-            )
+                container.db.execute_in_conn(
+                    conn,
+                    """
+                    UPDATE email_outbox
+                    SET status = 'canceled', lease_owner = NULL, lease_expires_at = NULL, updated_at = ?
+                    WHERE request_id = ? AND template_type IN ('invitation', 'reminder') AND status IN ('pending', 'sending')
+                    """,
+                    (now, request_id),
+                )
+                container.audit.record(
+                    org_id=actor["org_id"],
+                    request_id=request_id,
+                    document_id=req["document_id"],
+                    actor_type="user",
+                    actor_id=actor["user"]["id"],
+                    actor_email=actor["user"]["email"],
+                    event_type="request.canceled",
+                    ip_address=ip,
+                    user_agent=ua,
+                    document_sha256=req.get("pinned_document_sha256"),
+                    payload={"reason": opts.reason},
+                    conn=conn,
+                )
+                if opts.notify_signers:
+                    for s in container.db.fetchall_in_conn(conn, "SELECT * FROM request_signers WHERE request_id = ?", (request_id,)):
+                        ob_id = outbox.enqueue_email_in_conn(
+                            container.db,
+                            conn,
+                            org_id=actor["org_id"],
+                            request_id=request_id,
+                            signer_id=s["id"],
+                            recipient_email=s["email"],
+                            template_type="canceled",
+                            send_key="cancel",
+                            personal_message=opts.reason or "Canceled by sender",
+                            max_attempts=cfg.email_max_attempts,
+                            retry_window_hours=cfg.email_retry_window_hours,
+                        )
+                        cancel_outbox_ids.append(ob_id)
+
+            for ob_id in cancel_outbox_ids:
+                outbox.deliver_outbox_row(
+                    settings=cfg,
+                    db=container.db,
+                    audit=container.audit,
+                    emailer=container.emailer,
+                    outbox_id=ob_id,
+                )
             container.webhooks.dispatch(actor["org_id"], "request.canceled", {"request_id": request_id, "reason": opts.reason})
             result = _serialize_request(container.db.fetchone("SELECT * FROM signature_requests WHERE id = ?", (request_id,)))
             if owns_idem:
@@ -2431,6 +2674,8 @@ def create_app(settings: Optional[Settings] = None, *, seed_demo: Optional[bool]
 
     @app.post("/api/v1/maintenance/run", tags=["System"])
     def trigger_maintenance(actor: Dict[str, Any] = Depends(get_current_actor)) -> Dict[str, Any]:
+        # Sixth Audit Item 1: Maintenance can send reminder/expiration emails and expire active requests -> human session only!
+        require_human_session(actor, "Running maintenance manually")
         require_perm(actor, "org:admin")
         return run_maintenance_cycle(
             settings=cfg,
@@ -2447,7 +2692,11 @@ def create_app(settings: Optional[Settings] = None, *, seed_demo: Optional[bool]
 
     def _resolve_signing_session(token: str, *, allow_completion_token: bool = False) -> Tuple[Dict[str, Any], Dict[str, Any], Dict[str, Any]]:
         th = hash_token(token)
-        signer = container.db.fetchone("SELECT * FROM request_signers WHERE token_hash = ?", (th,))
+        signer = container.db.fetchone(
+            "SELECT * FROM request_signers WHERE token_hash = ? OR pending_token_hash = ?",
+            (th, th),
+        )
+        matched_pending = bool(signer and signer.get("pending_token_hash") == th and signer.get("token_hash") != th)
         is_completion_token = False
         if not signer and allow_completion_token:
             signer = container.db.fetchone("SELECT * FROM request_signers WHERE completion_token_hash = ?", (th,))
@@ -2457,8 +2706,9 @@ def create_app(settings: Optional[Settings] = None, *, seed_demo: Optional[bool]
         if not is_completion_token:
             if signer.get("token_revoked_at"):
                 raise HTTPException(status_code=410, detail="This signing link has been revoked")
-            if signer.get("token_expires_at"):
-                exp = datetime.fromisoformat(signer["token_expires_at"].replace("Z", "+00:00"))
+            exp_raw = signer.get("pending_token_expires_at") if matched_pending else signer.get("token_expires_at")
+            if exp_raw:
+                exp = datetime.fromisoformat(exp_raw.replace("Z", "+00:00"))
                 if exp <= datetime.now(timezone.utc):
                     raise HTTPException(status_code=410, detail="This signing link has expired")
         req = container.db.fetchone("SELECT * FROM signature_requests WHERE id = ?", (signer["request_id"],))
@@ -2702,9 +2952,10 @@ def create_app(settings: Optional[Settings] = None, *, seed_demo: Optional[bool]
         lease_until = (now_dt + timedelta(seconds=cfg.finalization_lease_seconds)).strftime("%Y-%m-%dT%H:%M:%SZ")
         prev_status = signer["status"]
 
-        # Third Audit Items 2 & 6: Atomic signer commit + finalization lease claim under shared per-org DB lock!
+        # Third & Fifth Audit: Atomic signer commit + signer.signed audit + next-signer outbox / finalization claim in ONE transaction!
         claimed = False
         remaining: List[Dict[str, Any]] = []
+        next_outbox_ids: List[str] = []
         with container.db.locked_org_transaction(org["id"]) as conn:
             cur_req = container.db.fetchone_in_conn(conn, "SELECT * FROM signature_requests WHERE id = ?", (req["id"],))
             if not cur_req or cur_req["status"] not in ACTIVE_REQUEST_STATUSES:
@@ -2730,6 +2981,22 @@ def create_app(settings: Optional[Settings] = None, *, seed_demo: Optional[bool]
             if updated != 1:
                 raise HTTPException(status_code=409, detail="Signature was already submitted")
 
+            # Fifth Audit Item 3: Write signer.signed audit event in the EXACT SAME transaction as the signature!
+            container.audit.record(
+                org_id=org["id"],
+                request_id=req["id"],
+                document_id=req["document_id"],
+                actor_type="signer",
+                actor_id=signer["id"],
+                actor_email=signer["email"],
+                event_type="signer.signed",
+                ip_address=ip,
+                user_agent=ua,
+                document_sha256=req.get("pinned_document_sha256"),
+                payload={"field_count": len(validated_values), "consent_text_version": body.consent_text_version},
+                conn=conn,
+            )
+
             all_signers = container.db.fetchall_in_conn(
                 conn,
                 "SELECT * FROM request_signers WHERE request_id = ? ORDER BY routing_order ASC, created_at ASC",
@@ -2754,21 +3021,28 @@ def create_app(settings: Optional[Settings] = None, *, seed_demo: Optional[bool]
                     "UPDATE signature_requests SET status = 'partially_signed', updated_at = ? WHERE id = ? AND status IN ('sent', 'viewed', 'partially_signed')",
                     (now, req["id"]),
                 )
+                if cur_req["workflow_mode"] == "sequential":
+                    active_now = [s for s in remaining if s["status"] in {"invited", "viewed"}]
+                    if not active_now:
+                        next_order = min(int(s["routing_order"]) for s in remaining)
+                        for nxt in remaining:
+                            if int(nxt["routing_order"]) == next_order and nxt["status"] == "pending":
+                                ob_id = outbox.enqueue_email_in_conn(
+                                    container.db,
+                                    conn,
+                                    org_id=org["id"],
+                                    request_id=req["id"],
+                                    signer_id=nxt["id"],
+                                    recipient_email=nxt["email"],
+                                    template_type="invitation",
+                                    send_key="initial",
+                                    subject_override=cur_req.get("email_subject"),
+                                    personal_message=nxt.get("personal_message") or cur_req.get("email_message"),
+                                    max_attempts=cfg.email_max_attempts,
+                                    retry_window_hours=cfg.email_retry_window_hours,
+                                )
+                                next_outbox_ids.append(ob_id)
 
-        # Issue 2: Record pinned document SHA-256 in every signer.signed audit event!
-        container.audit.record(
-            org_id=org["id"],
-            request_id=req["id"],
-            document_id=req["document_id"],
-            actor_type="signer",
-            actor_id=signer["id"],
-            actor_email=signer["email"],
-            event_type="signer.signed",
-            ip_address=ip,
-            user_agent=ua,
-            document_sha256=req.get("pinned_document_sha256"),
-            payload={"field_count": len(validated_values), "consent_text_version": body.consent_text_version},
-        )
         container.webhooks.dispatch(
             org["id"], "signer.signed", {"request_id": req["id"], "signer_id": signer["id"], "email": signer["email"]}
         )
@@ -2807,14 +3081,16 @@ def create_app(settings: Optional[Settings] = None, *, seed_demo: Optional[bool]
                         break
                     time.sleep(0.025)
         else:
-            if req["workflow_mode"] == "sequential":
-                active_now = [s for s in remaining if s["status"] in {"invited", "viewed"}]
-                if not active_now:
-                    next_order = min(int(s["routing_order"]) for s in remaining)
-                    for nxt in remaining:
-                        if int(nxt["routing_order"]) == next_order:
-                            raw_next, _ = _issue_signer_invitation(org, req, nxt)
-                            next_links[nxt["email"]] = f"{cfg.public_base_url}/sign/{raw_next}"
+            for ob_id in next_outbox_ids:
+                res = outbox.deliver_outbox_row(
+                    settings=cfg,
+                    db=container.db,
+                    audit=container.audit,
+                    emailer=container.emailer,
+                    outbox_id=ob_id,
+                )
+                if res and res.get("raw_token"):
+                    next_links[res["email"]] = f"{cfg.public_base_url}/sign/{res['raw_token']}"
 
         # Third Audit Item 6: NEVER report 'completed' unless the database row actually says 'completed'!
         actual_row = container.db.fetchone("SELECT status FROM signature_requests WHERE id = ?", (req["id"],))
